@@ -517,11 +517,14 @@ private def prefixSymOf (cs : List Char) : List Char :=
 
 private def combineAmt (line : Nat) (op : Char) (a b : Amount) :
     Except String Amount := do
-  -- multiplying by N% divides by 100 ($1000 * 19% = $190); dividing
-  -- by N% multiplies by 100 ($1190 / 19% = $6263.16); the result
-  -- keeps the left commodity, gaining "%" only from a bare left side
-  if op == '*' && b.comm == "%" then
-    pure ⟨if a.comm == "" then "%" else a.comm, a.q * b.q / 100⟩
+  -- `%` is a fraction when the other side has a commodity, on either
+  -- side ($1000 * 19% = 19% * $1000 = $190); the product takes the
+  -- other side's commodity; a bare side leaves `%` unscaled
+  -- (10 * 19% = 190%, through the general branch below). Dividing by
+  -- N% multiplies by 100 ($1190 / 19% = $6263.16) and keeps the left
+  -- commodity
+  if op == '*' && ((a.comm == "%" && b.comm != "") || (b.comm == "%" && a.comm != "")) then
+    pure ⟨if a.comm == "%" then b.comm else a.comm, a.q * b.q / 100⟩
   else if op == '/' && b.comm == "%" then
     if b.q == 0 then err line "division by zero in amount expression"
     else pure ⟨a.comm, a.q / b.q * 100⟩

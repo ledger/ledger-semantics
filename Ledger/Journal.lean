@@ -4815,9 +4815,9 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           lotScale := if scale == 0 then 1 else scale
           -- the lot price that C++ keeps in the annotation of the amount:
           -- reduced as C++ parses it, and for `{{T}}` divided by the
-          -- quantity, a quotient without a commodity taking the amount's
-          -- but where the amount is in `%` (amount.cc:799-808, 814-815),
-          -- and rounded at the amount's precision plus the display
+          -- quantity, a quotient without a commodity taking the amount's,
+          -- `%` included, since amount arithmetic gives `%` no meaning
+          -- of its own (amount_t::operator/=), and rounded at the amount's precision plus the display
           -- precision of the quotient's commodity plus six
           -- (amount.cc:1905-1923; test/regress/3232.test writes both
           -- forms), read as it stood before the posting, which can differ
@@ -4830,7 +4830,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
             else p.lotUnit.map fun lu =>
               let c := canonAmt stv lu
               let rc := (rawAmount.map (·.comm)).getD ""
-              let comm := if p.lotTotal && c.comm == "" && rc != "%" then rc else c.comm
+              let comm := if p.lotTotal && c.comm == "" then rc else c.comm
               if p.lotTotal && comm != "" then
                 ⟨comm, roundAt (p.amtPrec + (precsBefore.lookup comm).getD 0 + 6) c.q⟩
               else c

@@ -587,11 +587,8 @@ def exchangeRows (res : Journal.Result) (arr : Array (List (Account × ℚ)))
     -- for `Assets:A` on both C++ binaries
     <|> (if target == "" || held.contains "" then some ("null-commodity", "")
           else none)
-    -- percent: C++ multiplies by an amount in `%` as by a hundredth of
-    -- it (amount.cc:727-740), when it values an amount in `%`
-    -- (amount.cc:1324-1325) and when a chain multiplies by a price in
-    -- `%` (history.cc:589-596), so that the target `%`, a holding in it
-    -- and a chain through it are refused
+    -- percent: the oracle models no valuation in `%`, so that the target
+    -- `%`, a holding in it and a chain through a price in it are refused
     <|> (if target == "%" || held.contains "%"
             || verdicts.any (fun (_, v) => match v with
                 | .rate _ via => via.contains "%" | _ => false) then
