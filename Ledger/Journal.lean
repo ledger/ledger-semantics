@@ -4740,22 +4740,21 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
       stv := bumpPrecision stv c d
     -- a style learned from a posting amount reaches its commodity, as
     -- C++ migrates it to a commodity that is not locked
-    -- (amount.cc:1836-1837). Three departures are known. First, C++
+    -- (amount.cc:1836-1837). C++ migrates no style to a commodity that a
+    -- `D` directive or a `format` subdirective has locked
+    -- (COMMODITY_STYLE_NO_MIGRATE; textual_directives.cc, the
+    -- `default_commodity_directive` and `commodity_format_directive`),
+    -- which `lockPrecision` records in `St.lockedPrec`, so a locked
+    -- commodity learns no style here either: after
+    -- `commodity NOK` with `format 1,000.00 NOK`, `X 0,07 NOK` reads
+    -- 0.07 locally and a later `1,500 NOK` is 1500 (regress
+    -- decimal-comma-order). Two departures are known. First, C++
     -- reads a bare amount with the style of the null commodity
     -- (amount.cc:1714-1715), which only the amount of a `D` directive
     -- changes (amount.cc:1850, textual_directives.cc:157), while a bare
     -- posting amount teaches it here: after `X 10,50` against an elided
     -- `Y`, C++ accepts a later bare `5.25`, which is rejected here as
-    -- ambiguous (fail-closed). Second, C++ migrates no style to a
-    -- commodity that a `D` directive or a `format` subdirective has
-    -- locked (amount.cc:1836; textual_directives.cc:165, 875), while
-    -- `lockPrecision` locks the precision alone and the style is
-    -- learned here: after `D 1,000.00 EUR` and `X 10,50 EUR`, C++
-    -- accepts a later `5.25 EUR`, which is rejected here as ambiguous
-    -- (fail-closed), and after `D $1,000.00` and `X $1,5`, or after
-    -- `commodity EUR` with `format 1,000.00 EUR` and `X 10,5 EUR`, C++
-    -- reads a later `$1,500` or `1,500 EUR` as 1500, where it is read
-    -- as 1.5 here (wrong rows). Third, an amount expression teaches no
+    -- ambiguous (fail-closed). Second, an amount expression teaches no
     -- style here, since `parseAmount` reports none for it, while C++
     -- parses each literal of a posting expression with migration
     -- (textual_xacts.cc:585-587, token.cc:548-555), so that the
@@ -4765,7 +4764,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
     -- where it is read as 1500 here (wrong rows)
     match learned with
     | some (c, b) =>
-        stv := { stv with amt := { stv.amt with styles := (c, b) :: stv.amt.styles } }
+        if !stv.lockedPrec.contains c then
+          stv := { stv with amt := { stv.amt with styles := (c, b) :: stv.amt.styles } }
     | none => pure ()
     -- the decimals of a posting amount reach its commodity, as C++
     -- migrates them (amount.cc:1836-1849). For an amount expression
@@ -6821,8 +6821,7 @@ private def handleDirective (st : St) (n : Nat) (t : String) :
       -- `Assets:Cash  $1.2345` against an elided `Equity` and then
       -- `D $1.00`, `3 AAPL @@ $100` records $33.3333333333 in C++ and
       -- $33.33333333 here. C++ locks the style with the same flag, which
-      -- `lockPrecision` does not model; the style rule of `finalizeXact`
-      -- records that departure
+      -- the style rule of `finalizeXact` reads from `St.lockedPrec`
       match parseAmount st.amt n restS with
       | .ok r =>
           let st := lockPrecision st r.amount.comm r.decimals
