@@ -2580,6 +2580,22 @@ private structure ZeroCompletion where
       otherwise with at most one posting, of zero -/
   split : Bool
 
+/-- `$name` in an automated posting's account (ledger xact.cc
+`expand_account_variables`): `$account` and `$account_base` become the
+matched posting's account and its last component; any other name, and
+a `$` not followed by a letter or `_`, stays as written.  Substituted
+text is not rescanned. -/
+private partial def expandAccountVars (matched : String) : List Char → String
+  | [] => ""
+  | '$' :: rest =>
+    let name := rest.takeWhile fun c => c.isAlpha || c == '_'
+    let tail := expandAccountVars matched (rest.drop name.length)
+    match String.ofList name with
+    | "account" => matched ++ tail
+    | "account_base" => ((matched.splitOn ":").getLast?.getD matched) ++ tail
+    | n => "$" ++ n ++ tail
+  | c :: rest => c.toString ++ expandAccountVars matched rest
+
 /-- Extend a balanced transaction by its automated transactions, one
     rule at a time, as C++ runs `extend_xact` for each rule
     (journal.cc:659-661, xact.cc:1426-1691). Besides the extended
@@ -3038,9 +3054,9 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
             String.intercalate rep (acc.splitOn pat)
           else acc
         let acct := ap.account
-        let acct := sub "$account" p.account acct
         let acct := sub "%(account)" p.account acct
         let acct := sub "%(payee)" payee acct
+        let acct := if ap.account.contains '$' then expandAccountVars p.account acct.toList else acct
         -- the factor of a commodity equivalence, by which `canonAmt`
         -- reduces the generated amount and by which the template's lot
         -- price per unit is divided, as `finalizeXact` divides that of a
