@@ -487,6 +487,13 @@ structure PostSpec where
       lines that gives one (`noteDateOf`): `some (some d)` for the day
       `d`, and `some none` for a date that this reader does not read -/
   noteDate : Option (Option Int) := none
+  /-- the date that the note on the posting's own line gives it
+      (`noteDateOf`), encoded as `noteDate` is: the only note that C++
+      has read when it computes the balance assignment of that line
+      (`instance_t::parse_post`, src/textual_xacts.cc, the pre-parse
+      before `compute_balance_diff`;
+      test/regress/balance-assert-posting-date.test) -/
+  lineDate : Option (Option Int) := none
   deriving Repr
 
 instance : Inhabited PostSpec :=
@@ -593,7 +600,11 @@ private inductive Pending where
     here (wrong rows); with `Assets:A  $10` before, `<Assets:A>  5 EUR`
     followed by `Assets:A  = 0` in one transaction is rejected by C++
     and accepted here (fail-open), and `<Assets:A>  $3` followed by
-    `Assets:A  = 0` posts `$-13` in C++ and `$-10` here (wrong rows). -/
+    `Assets:A  = 0` posts `$-13` in C++ and `$-10` here (wrong rows).
+    The date of an event is that of its posting, the date that a note
+    gives the posting (`PostSpec.noteDate`) or else its transaction's,
+    and `none` where the note gives a date that this reader does not
+    read (`noteDateOf`). -/
 private inductive EvKind where
   | real | virt | timelog
   deriving DecidableEq
@@ -695,7 +706,7 @@ structure St where
   defaultYear : Option Int := none
   uuids : List String := []
   balances : List ((String × String) × ℚ) := []
-  datedEvents : List ((String × String) × Int × ℚ × EvKind) := []
+  datedEvents : List ((String × String) × Option Int × ℚ × EvKind) := []
   gens : List (List (Account × ℚ)) := []   -- reversed
   pending : Pending := .none
   /-- open timelog check-ins: the time, the account named under the
@@ -3071,6 +3082,13 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
             let c := canonAmt st lu
             ⟨c.comm, c.q / scale⟩
           lotTotal := ap.lotTotal, lotScale := scale
+          -- a generated posting takes the date of the posting that it was
+          -- generated from where its template posting has none
+          -- (xact.cc:1726-1727;
+          -- test/regress/balance-assert-posting-date-generated.test); a
+          -- date that a note of the template posting gives is not read
+          -- here, a departure
+          noteDate := p.noteDate
           : PostSpec }
   -- the refusals of completions that C++ splits or posts at zero (the
   -- docstring gives the rule and its witnesses): `loose` drops a
@@ -4840,7 +4858,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           costLotComm := p.costLotComm.map named
           rateFixed := rawAmount.any fun a => a.comm != "" && !p.annotated
             && stv.fixatedComms.contains (some a.comm)
-          noteDate := noteDateOf stv p.note }
+          noteDate := noteDateOf stv p.note
+          lineDate := noteDateOf stv p.note }
         posts := p :: posts
     | none => pure ()
   let ordered := posts.reverse
@@ -4940,18 +4959,23 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
     let l := upd l (k.1, k.2, false)
     if isReal then upd l (k.1, k.2, true) else l
   let xd := (headerDateF stv.dfmt stv.defaultYear _header).getD 0
-  -- the account's balance as of this transaction's date (#1092,
+  -- the account's balance as of the assignment's date (#1092,
   -- textual_xacts.cc:430-438). The real-only balance leaves out only
   -- the virtual postings, so a timelog posting stays in it
-  -- (textual_xacts.cc:435, and account.cc:868 in file order). C++
-  -- compares the date of each earlier posting itself (`post_t::date`,
-  -- post.cc:143-174), which a posting note `; [DATE]` sets, while every
-  -- event here carries the date of its transaction, a known departure:
-  -- with `20 EUR` and `$10  ; [2024/12/01]` posted to `Assets:A` on
-  -- 2024/01/01, C++ reads only the euros for `Assets:A  = 0` on
-  -- 2024/06/01 and posts `-20 EUR`, which is rejected here
-  -- (fail-closed), and for `Assets:A  = $0` it posts a zero, where the
-  -- dollars are moved out here (wrong rows). An assignment also reads
+  -- (textual_xacts.cc:435, and account.cc:868 in file order). The
+  -- balance is read as of the date of the assigning posting, which C++
+  -- takes from `post_t::date` (post.cc:143-174) once it has read the
+  -- note on the posting's own line and no later one (`PostSpec.lineDate`),
+  -- and each earlier posting counts by its own date (`PostSpec.noteDate`,
+  -- recorded in `St.datedEvents`), both witnessed by
+  -- test/regress/balance-assert-posting-date.test and
+  -- balance-assert-posting-date-generated.test. Two departures remain: a
+  -- date that a note of the transaction or an `apply tag` gives the
+  -- transaction (`xactNoteDate`), which C++ follows through
+  -- `xact_t::date` for the cutoff and for the earlier postings, is
+  -- followed for neither, both reading `xd`; and under `--effective` C++
+  -- orders by effective dates, which this reader never reads. An
+  -- assignment also reads
   -- its account as written, while C++ reads it after a payee rule has
   -- mapped an `Unknown` account (journal_t::register_account,
   -- journal.cc:179-188), and the balances here are kept under the mapped
@@ -4960,9 +4984,9 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   -- posted to `Expenses:Unknown` by the payee `Grocer`, C++ rejects
   -- `Expenses:Unknown  = 0` in a later transaction of that payee, which
   -- is accepted here (fail-open)
-  let balAsOf := fun (acct comm : String) (realOnly : Bool) =>
+  let balAsOf := fun (acct comm : String) (realOnly : Bool) (cutoff : Int) =>
     stv.datedEvents.foldl (init := (0 : ℚ)) fun acc ((a, c), d, q, k) =>
-      if a == acct && c == comm && d <= xd && (!realOnly || k != .virt)
+      if a == acct && c == comm && d.any (· <= cutoff) && (!realOnly || k != .virt)
       then acc + q else acc
   for p in ordered do
     match p.assignTarget with
@@ -4981,7 +5005,17 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         -- a departure recorded at `EvKind`
         let realOnly := p.kind == .real && stv.datedEvents.any
           fun ((a, _), _, _, k) => a == p.account && k == .real
-        let curOf := fun (c : String) => balAsOf p.account c realOnly
+        -- a note date that `priceDay` does not read (`some none`, as
+        -- under `--input-date-format` or a two-digit year) is refused at
+        -- the assignment that would read it (fail-closed), rather than
+        -- guessed
+        if stv.datedEvents.any (fun ((a, _), d, _, _) => a == p.account && d.isNone) then
+          err p.line "balance assignment reads a posting whose note date is not read"
+        let cutoff ← match p.lineDate with
+          | some (some d) => pure d
+          | some none => err p.line "balance assignment dated by a note whose date is not read"
+          | none => pure xd
+        let curOf := fun (c : String) => balAsOf p.account c realOnly cutoff
           + ((intra.lookup (p.account, c, realOnly)).getD 0)
         if target.comm == "" then
           -- a target without a commodity (textual_xacts.cc:817-871). C++
@@ -5449,9 +5483,12 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         -- `0 AAPL {$40}` leave its elided posting without an amount,
         -- which it rejects (xact.cc:1014-1015). This accepts the journal
         -- with no nonzero flow (fail-open).
+        -- the completion is the elided posting itself, which keeps the
+        -- date of its note (xact.cc:234-246;
+        -- test/regress/balance-assert-posting-date-generated.test)
         let comps := residualExact.map fun (c, s) =>
           { line := e.line, inferred := costTagged c s, note := e.note
-            account := e.account, kind := e.kind
+            account := e.account, kind := e.kind, noteDate := e.noteDate
             amount := some ⟨c, -s⟩, splitRisk := atRisk c : PostSpec }
         let kept := pool.filter fun p => !(p.amount.isNone && p.assignTarget.isNone)
         -- the completions follow the postings kept, while C++ fills the
@@ -5532,7 +5569,11 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   -- flows: own amounts of every posting
   let flows := finalPosts.filterMap fun p =>
     p.amount.map fun a => (Account.mk (acctFor p.account) a.comm, a.q)
-  -- running balances (dated, for date-ordered assignments — 1092)
+  -- running balances (dated, for date-ordered assignments — 1092), each
+  -- event dated by its posting's note, else by its transaction
+  let evDate := fun (p : PostSpec) => match p.noteDate with
+    | none => some xd
+    | some d => d
   for p in finalPosts do
     match p.amount with
     | some a =>
@@ -5540,7 +5581,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         stv := bumpBal stv nm a.comm a.q
         stv := bumpStat stv nm a.comm p.inferred a.q
         stv := { stv with datedEvents :=
-          ((nm, a.comm), xd, a.q, if p.kind == .real then .real else .virt)
+          ((nm, a.comm), evDate p, a.q, if p.kind == .real then .real else .virt)
             :: stv.datedEvents }
     | none => pure ()
   -- C++ adds every posting that is not deferred to its account, with or
@@ -5560,7 +5601,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   for p in rposts do
     if p.kind == .real && p.amount.isNone then
       stv := { stv with datedEvents :=
-        ((acctFor p.account, ""), xd, 0, .real) :: stv.datedEvents }
+        ((acctFor p.account, ""), evDate p, 0, .real) :: stv.datedEvents }
   -- the points of `costPoints`, written now that the transaction is
   -- balanced, since Phase 6 follows the implicit exchange of Phase 3,
   -- and those of the costs that the implicit exchange computes where the
@@ -8425,7 +8466,7 @@ def run (input0 : String) (dcDefault : Bool := false)
               -- balance, from which C++ leaves out only virtual postings
               -- (textual_xacts.cc:398-409, 435)
               st := { st with datedEvents :=
-                ((a.name, a.commodity), ((stop / 86400 : ℚ).floor : Int),
+                ((a.name, a.commodity), some ((stop / 86400 : ℚ).floor : Int),
                  dq, .timelog) :: st.datedEvents }
       else if t.startsWith "= " then
         -- auto-xact: compile predicate, collect template block;
