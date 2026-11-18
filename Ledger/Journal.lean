@@ -40,8 +40,9 @@ outputs (the `SemanticBisimulation` ctest is the standing check):
     xact.cc:422-423), and when the two orders lead to different
     verdicts, the order-dependent rule passes a real residual in
     exactly two commodities.
-  - *Zero test and allowance*: the zero test rounds at display
-    precision as C++ prints an amount (`Parse.cppRoundAt`), widened in
+  - *Zero test and allowance*: the zero test asks whether the residual
+    lies within half a unit at display precision, an exact half
+    included (`Parse.withinHalfUnit`), widened in
     the real pool for a cost commodity shown without decimals
     (regress/1114), and asks for exact zero in the null commodity. A
     residual left to these tests passes when its part in each
@@ -919,15 +920,15 @@ private def bumpPrecision (st : St) (comm : String) (d : Nat) : St :=
       | none => { st with precisions := (comm, d) :: st.precisions }
     { st' with amt := { st'.amt with precs := st'.precisions } }
 
-/-- Does `q` round to zero at `p` decimals? C++ `amount_t::is_zero`
-    prints the quantity at the precision in question through
-    `stream_out_mpq` and finds no nonzero digit (src/amount.cc:1417-1425
-    at 76b9dc2b2), so the test rounds as a printed amount does
-    (`cppRoundAt`): at precision 6 a residual of half a unit,
-    `0.0000005`, is zero, and at precision 7 the residual `0.00000005`
-    is not. -/
+/-- Is `q` zero at `p` decimals, as C++ `amount_t::is_zero` reads it?
+    C++ decides in exact arithmetic (`within_half_unit`,
+    src/amount.cc): `q` is zero when it lies within half a unit of
+    zero, an exact half included, so the residuals `0.0000005` at
+    precision 6 and `0.00000005` at precision 7 are both zero
+    (regress/balance-half-unit-residual), and `0.00000006` at
+    precision 7 is not (regress/balance-over-half-unit-residual). -/
 private def roundsToZeroAt (p : Nat) (q : ℚ) : Bool :=
-  cppRoundAt p q == 0
+  withinHalfUnit p q
 
 /-- Display-precision-tolerant zero test: does the residual round to
     zero at the commodity's learned precision? (Cost amounts never
@@ -5060,8 +5061,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           -- `$0.0004` and so zeroes the account, and with
           -- `Assets:B  1 BAR @ 0.0004 EUR` beside the `FOO`, it is rejected
           -- by C++ and here. With `@ $0.005` in the cost shape, the
-          -- difference of exactly half a unit is zero, since its binary
-          -- expansion rounds down (`cppRoundAt`), so that `Assets:A  = 0`
+          -- difference of exactly half a unit is zero (`withinHalfUnit`),
+          -- so that `Assets:A  = 0`
           -- posts a zero and a later `Assets:A  $0.01` leaves the account
           -- at `$0.005`, which shows as zero in C++ and here. The commodities
           -- considered are those of the account's balance and of its

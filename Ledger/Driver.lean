@@ -81,7 +81,7 @@ abbrev roundAt := Parse.roundAt
     converted unit and a default of zero for the base, as main's oracle
     rounds it: the exact decimal rounding of `roundAt`. C++ once formed
     the quotient through `stream_out_mpq` (src/amount.cc:208-245 at
-    76b9dc2b2, `cppRoundAt`), whose binary route past 231 places ended
+    76b9dc2b2), whose binary route past 231 places ended
     the thirds of regress/amount-print-high-precision in ...3319914273;
     C++ now divides exactly (src/amount.cc at 5f9855cef) and so does
     the row. The minimum of two places departs from C++ for a converted
@@ -136,8 +136,8 @@ def flowsFor (arr : Array (List (Account × ℚ)))
   (arr[i].filter fun p => p.1 = a).foldl (fun s p => s + p.2) 0
 
 /-- The row `COMMODITY|AMOUNT|ACCOUNT` of a total `v` at the account
-    `a`, displayed through `displayAmount`, or none when the total shows
-    as zero. `stat` counts the flows that the total sums and the inferred
+    `a`, displayed through `displayAmount`, or none when C++ reads the
+    total as zero. `stat` counts the flows that the total sums and the inferred
     ones among them. The total is displayed by `displayAmount`, except
     that a lone inferred amount renders at its recovered precision when
     the commodity has none, or when it would otherwise show as zero
@@ -146,7 +146,9 @@ def flowsFor (arr : Array (List (Account × ℚ)))
     rounds half away from zero as `roundAt` does, not as the row is
     printed (src/amount.cc:2041-2053, 1072-1100): `A 1 FOO @ $0.005`
     against an elided `B`, with `$` shown at two places, is not
-    widened, prints as zero, and leaves no row. -/
+    widened; its `$-0.005` lies within half a unit of zero, which
+    `amount_t::is_zero` counts as zero (`Parse.withinHalfUnit`), so it
+    leaves no row, although it would print as `$-0.01`. -/
 def displayRow (res : Journal.Result) (stat : Nat × Nat) (a : Account)
     (v : ℚ) : Option String :=
   let (dispComm, dispQ) := displayAmount res.equivs res.precisions a.commodity v
@@ -165,13 +167,17 @@ def displayRow (res : Journal.Result) (stat : Nat × Nat) (a : Account)
   -- (`format_accounts::mark_accounts`, src/output.cc:325 at
   -- 76b9dc2b2), and prints an amount of a balance only when it is
   -- nonzero (`print_amount_from_balance`, src/balance.cc:561), each
-  -- time by `amount_t::is_zero`, which reads the amount as it prints
-  -- at its display precision, the rounding `cppRoundAt` reproduces
-  -- (src/amount.cc:1374-1430). For a value that `exchangeRows` computes,
+  -- time by `amount_t::is_zero`, which counts a total within half a
+  -- unit of zero at its display precision as zero, an exact half
+  -- included (`Parse.withinHalfUnit`): a total of exactly half a unit
+  -- leaves no row, although `roundAt` would show it as one unit
+  -- (regress/display-rounding-ties, account E). For a value that `exchangeRows` computes,
   -- C++ reads the exact value instead where the precision that the value
   -- carries is not above the display precision (src/amount.cc:1407-1408),
   -- and the reason `rounds-to-zero` stands wherever the two can differ
   if dispQ = 0 then none
+  else if dispComm == a.commodity && a.commodity != ""
+      && withinHalfUnit prec v then none
   else some s!"{dispComm}|{ratToCanonical dispQ}|{a.name}"
 
 /-- The gross rows of an evaluated journal `res`, whose generators are
