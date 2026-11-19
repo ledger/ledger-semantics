@@ -5665,6 +5665,37 @@ private def unslash (r : String) : String :=
     String.ofList ((r.drop 1).toString.toList.dropLast)
   else r
 
+/-- The text between a pattern's delimiters `d`, with its backslash
+    escapes applied as `scan_pattern_literal` (exprbase.h) applies them:
+    with `regex`, `\d` and `\\` stand for the character after the
+    backslash and every other `\X` is kept whole; without it, every
+    `\X` stands for `X`. -/
+private def patternEscapes (regex : Bool) (d : Char) : List Char → List Char
+  | '\\' :: c :: r =>
+      if regex && c != d && c != '\\' then '\\' :: c :: patternEscapes regex d r
+      else c :: patternEscapes regex d r
+  | c :: r => c :: patternEscapes regex d r
+  | [] => []
+
+/-- The name an automated-transaction line gives, as textual_xacts.cc
+    Phase 1 (`instance_t::automated_xact_directive`) reads it: inside
+    `'`, `"` or `/` delimiters the name loses them and has its escapes
+    applied.  A name being defined (`= NAME :: PRED`) drops every
+    backslash; the name given to `enable`, `disable` or `delete`
+    (`forCommand`) is a regex, and inside `/.../` keeps every `\X`
+    whole but `\/` and `\\`, as a query's `/regex/` does.  A bare name
+    is returned unchanged. -/
+private def autoXactName (forCommand : Bool) (tok : String) : String :=
+  let cs := tok.toList
+  match cs.head? with
+  | some d =>
+      if cs.length ≥ 2 && cs.getLast? == some d
+          && (d == '\'' || d == '"' || d == '/') then
+        String.ofList
+          (patternEscapes (forCommand && d == '/') d ((cs.drop 1).dropLast))
+      else tok
+  | none => tok
+
 private def escLit (r : String) : String :=
   String.join (r.toList.map fun ch =>
     if "\\.*+?()[]|^$".toList.contains ch then
@@ -8485,8 +8516,10 @@ def run (input0 : String) (dcDefault : Bool := false)
                 else if last == "delete" then some (nm, none)
                 else none
           | _ => none
+        -- textual_xacts.cc Phase 1 and 3: a command matches stored
+        -- names with the regex its name gives (`autoXactName true`)
         let nameMatches := fun (nm : String) (r : AutoRule) =>
-          let nm := unquoteAny nm
+          let nm := autoXactName true nm
           match r.name with
           | some n =>
               n == nm ||
@@ -8502,12 +8535,14 @@ def run (input0 : String) (dcDefault : Bool := false)
             st := { st with autos := st.autos.filter fun r =>
               !(nameMatches nm r) }
         | none =>
-        -- `= "name" :: PRED` names the rule
+        -- `= "name" :: PRED` names the rule; textual_xacts.cc Phase 1
+        -- stores the name with every backslash dropped
+        -- (`autoXactName false`), whatever its delimiters
         let (ruleName, predS) :=
           match predS.splitOn "::" with
           | [nm, rest] =>
               let nm := trimS nm
-              (some (unquoteAny nm), trimS rest)
+              (some (autoXactName false nm), trimS rest)
           | _ => (none, predS)
         -- test/regress/842.test: `tag("K") == "V"` is read within the
         -- bounds of `tagEqScan`, which approved this line
