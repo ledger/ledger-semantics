@@ -2061,9 +2061,10 @@ private def parsePosting (st : St) (line : Nat) (raw : String)
   if content.isEmpty then
     pure (none, none, none, 0, false, [])
   else if !periodic && (content.startsWith "assert "
-      || content.startsWith "check " || content.startsWith "expr ") then
-    -- an inline `assert`, `check` or `expr` line: C++ verifies the first
-    -- two and evaluates the third, for which `finalizeXact` sets
+      || content.startsWith "check " || content.startsWith "expr "
+      || content.startsWith "eval ") then
+    -- an inline `assert`, `check`, `expr` or `eval` line: C++ verifies the
+    -- first two and evaluates the last two, for which `finalizeXact` sets
     -- `St.valueExprAll`. An assignment inside a check, or inside an
     -- assertion that holds, is a limit that `Result.valueExprAll` states;
     -- an assertion that fails makes C++ reject the journal
@@ -4693,15 +4694,16 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   let valueTagged := namesValueTag (noteText _header)
     || rawPosts.any (fun (_, r) => namesValueTag (noteText r))
     || st.applyTags.any (·.any namesValueTag)
-  -- an `expr` line of a dated transaction (`parsePosting`), which C++
-  -- evaluates as it reads the transaction, before any look-up of its UUID
-  -- (textual_xacts.cc:1107-1118), in a scope where an assignment defines a
-  -- name that a valuation can call, sets `St.valueExprAll`
+  -- an `expr` or `eval` line of a dated transaction (`parsePosting`),
+  -- which C++ evaluates as it reads the transaction, before any look-up of
+  -- its UUID (textual_xacts.cc:1107-1118), in a scope where an assignment
+  -- defines a name that a valuation can call, sets `St.valueExprAll`
   -- (`Result.valueExprAll`): after `expr market(a, d, t) = 7` as a line of
   -- a transaction, or of a duplicate of a UUID, `bal -X $` shows 7 for
   -- every account on both C++ binaries
   let st := if !periodic && rawPosts.any (fun (_, r) =>
-      (stripStatus (trimS (splitNote r).1)).startsWith "expr ") then
+      let c := stripStatus (trimS (splitNote r).1)
+      c.startsWith "expr " || c.startsWith "eval ") then
     { st with valueExprAll := true }
   else st
   -- parse postings, learning styles as we go; standalone comments
