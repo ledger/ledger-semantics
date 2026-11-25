@@ -177,42 +177,15 @@ structure PostSpec where
       divides the per-unit price out of the total and interns the
       annotated commodity (amount.cc:1908-1925); on an amount without a
       commodity it keeps no annotation (amount.cc:1908), and so, unlike
-      `lotUnit`, this is not set there. When the matched posting has a
-      cost and the template posting none, an automated posting whose
-      amount copies an annotation that bears the mark takes its
-      per-unit price, unscaled by its quantity and negated for a
-      negative amount, as its whole cost (xact.cc:1611-1621).
-
-      This field records what the posting writes, while C++ keeps the
-      mark on the interned commodity. The mark is not a semantic flag
-      (annotate.h:95), so annotations that differ only in it are equal
-      and ordered alike (annotate.h:120-125, annotate.cc:122-128), and
-      the pool returns the annotated commodity already interned for the
-      same base, per-unit price, date, tag, value expression and fixated
-      flag (pool.cc:200, 212-243). The lot of a key interned first in parse order, in the
-      same transaction or an earlier one, therefore decides the mark for
-      every later lot of that key, and a rule that takes this field for
-      the mark departs from C++ in each direction. Under `= /Assets:A/`
-      with `Assets:X 1` and `Assets:Y $-50`, C++ rejects
-      `10 AAA {{$50}} @ $5` against `$-50` with the remainder `$-45`,
-      but accepts it after an earlier transaction of
-      `10 AAA {$5} @ $5`, and accepts `10 AAA {{$50}}` written after
-      `10 AAA {$5}` in one transaction against `$-100`, where this field
-      is set (fail-closed). It accepts `10 AAA {$5} @ $5` against `$-50`
-      alone, but rejects it with the remainder `$-45` after an earlier
-      transaction of `10 AAA {{$50}} @ $5`, where this field is not set
-      (fail-open). -/
+      `lotUnit`, this is not set there. `lotPrice` reads it for the
+      rounding of that quotient. The mark itself only steers printing:
+      the cost that an automated posting derives from a lot price is the
+      price per unit times the generated quantity for `{{T}}` as for
+      `{P}` (`cost_from_lot_annotation` in xact.cc, `verifyExtended`),
+      so the mark that C++ keeps on the interned commodity, which the
+      lot of a key interned first decides (pool.cc:200, 212-243), reaches
+      no verdict here. -/
   lotTotal : Bool := false
-  /-- the factor by which a commodity equivalence reduced the amount,
-      and by which `lotUnit` was divided, or 1 when none applies. C++
-      parses the amount unreduced (textual_xacts.cc:583) and reduces it
-      at the end of `finalize` for a transaction, but not for a
-      periodic template (xact.cc:987-996), nor for a posting that an
-      automated transaction generates afterwards. Where the amount stays
-      unreduced, its price per unit, which C++ takes as the whole cost
-      derived from a lot marked as a total (xact.cc:1617-1621), is
-      `lotUnit` times this factor. -/
-  lotScale : ℚ := 1
   /-- the lot price per unit that C++ keeps in the annotation of the
       amount as written, for an amount with a commodity whose own lot
       price `lotUnit` records. A `{P}` is reduced through the commodity
@@ -224,10 +197,11 @@ structure PostSpec where
       commodity C++ rounds it half away from zero at the precision of
       the amount plus the display precision of that commodity plus six
       (amount.cc:1908-1923), while `lotUnit` keeps it exact and divides
-      it by `lotScale`. C++ reads that display precision after the
-      amount's literal has taught its precision to the commodity of the
-      amount as written (amount.cc:1836-1849), and this field reads it
-      as it stood before the posting (`finalizeXact`), which can differ
+      it by the factor of a commodity equivalence. C++ reads that
+      display precision after the amount's literal has taught its
+      precision to the commodity of the amount as written
+      (amount.cc:1836-1849), and this field reads it as it stood before
+      the posting (`finalizeXact`), which can differ
       only for a quotient in that commodity, a lot price that is never
       recorded (`exchangePoints`). After `1.00 EUR`
       has taught `EUR` two places, `3 XYZ {{10 EUR}}` keeps
@@ -520,9 +494,6 @@ structure AutoPost where
       derives that posting's cost from it when the matched posting has
       a cost and the template posting none (xact.cc:1613-1627) -/
   lotUnit : Option Amount := none
-  /-- the lot price of `lotUnit` is written as a total, `{{T}}` or
-      `{{=T}}`, as `PostSpec.lotTotal` records it -/
-  lotTotal : Bool := false
   deriving Repr
 
 inductive DateCmp where
@@ -3044,7 +3015,18 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
                 (init := src) fun acc (k, v) =>
               String.intercalate v
                 (acc.splitOn ("tag(\"" ++ k ++ "\")"))
-            let bAmt := p.costVal.getD a
+            -- `b` and `cost` are get_cost (post.cc:404-421): the cost,
+            -- else, for an amount with a lot price, that price per unit
+            -- times the amount (amount_t::price), which is also the cost
+            -- that Phase 4 gives a fixated lot (`cost_from_lot_annotation`
+            -- in xact.cc), else the amount. A cost that Phase 3 computes
+            -- is not read here, a departure (wrong rows): under
+            -- `= /Food/` with `(Budget)  (-b)`, C++ books `$-11` for
+            -- `Expenses:Food 10 EUR` against `Assets:Cash $-11`, and
+            -- this books `-10 EUR`
+            let lotValue : Option Amount := p.lotUnit.bind fun lu =>
+              if a.comm == "" then none else some ⟨lu.comm, lu.q * a.q⟩
+            let bAmt := (p.costVal <|> lotValue).getD a
             let gAmt := p.gainVal.getD ⟨(p.costVal.getD a).comm, 0⟩
             let ctx := { st.amt with
               precs := st.precisions
@@ -3083,7 +3065,6 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
           lotUnit := ap.lotUnit.map fun lu =>
             let c := canonAmt st lu
             ⟨c.comm, c.q / scale⟩
-          lotTotal := ap.lotTotal, lotScale := scale
           -- a generated posting takes the date of the posting that it was
           -- generated from where its template posting has none
           -- (xact.cc:1726-1727;
@@ -4396,28 +4377,29 @@ private def exchangePoints (st : St) (xact : List PostSpec)
     Otherwise, when the matched posting has a cost, written or computed
     by Phase 3 in the orientation taken, and the generated amount
     carries a lot price, it weighs the cost that C++ derives from that
-    price (xact.cc:1613-1627): the price per unit times the generated
-    quantity, or, for a lot written `{{T}}`, the price per unit
-    unscaled and negated for a negative quantity, since the annotation
-    keeps ANNOTATION_PRICE_NOT_PER_UNIT after amount parsing divides
-    the total by the quantity (amount.cc:1909-1923, `PostSpec.lotTotal`).
+    price (`cost_from_lot_annotation` in xact.cc): the price per unit
+    times the generated quantity, for a lot written `{{T}}` as for one
+    written `{P}`, since amount parsing stores the total divided by the
+    quantity (amount.cc:1909-1923) and ANNOTATION_PRICE_NOT_PER_UNIT
+    only steers printing. `lotUnit` is the price per reduced unit and
+    the generated amount is reduced here (`canonAmt`), so the product is
+    the one C++ forms from the amount as it holds it, reduced or not.
     The lot price is:
-    - the template amount's own (`AutoPost.lotUnit`). C++ never reduces
-      that amount, so the price per unit of a `{{T}}` lot is `lotUnit`
-      times `lotScale`. Under `= /Food/` with `Assets:X 1 AAA {$5}` and
+    - the template amount's own (`AutoPost.lotUnit`), which C++ never
+      reduces. Under `= /Food/` with `Assets:X 1 AAA {$5}` and
       `Assets:Y $-5`, C++ accepts `Expenses:Food 10 EUR @ $1.10` against
-      an elided posting, deriving `$5` for `Assets:X`, and with
-      `Assets:Y -1 AAA` it rejects the transaction;
+      an elided posting, deriving `$5` for `Assets:X`, as it does with
+      `Assets:X 2 AAA {{$5}}`, and with `Assets:Y -1 AAA` it rejects the
+      transaction;
     - else, when the generated amount copies the matched posting's
       annotation (the flag of `applyAutos`), the lot price that the
       matched posting writes. `finalize` reduces the matched amount at
-      its end (xact.cc:987-996), so the price per unit of a `{{T}}` lot
-      is `lotUnit` itself; a periodic template is not reduced, and
-      there it is `lotUnit` times `lotScale`. Beside `C 1 Kb = 1024 b`,
-      under `= /Food/` with `Assets:X 1` and `Assets:Y $-5`, C++ rejects
-      `Expenses:Food 2 Kb {{$10}} @ $5` against an elided posting,
-      deriving `$0.0048828125` for `Assets:X`, and accepts the same
-      postings in a periodic template, deriving `$5`;
+      its end (xact.cc:987-996), and a periodic template is not reduced;
+      the derived cost is the same either way. Beside `C 1 Kb = 1024 b`,
+      under `= /Food/` with `Assets:X 1` and `Assets:Y $-10`, C++
+      accepts `Expenses:Food 2 Kb {{$10}} @ $5` against an elided
+      posting, deriving `$10` for `Assets:X`, in a transaction and in a
+      periodic template alike, and with `Assets:Y $-5` it rejects both;
     - else, under the same flag in a transaction with a date, the
       per-unit cost with which Phase 6 annotates the matched amount
       (xact.cc:802-811, pool.cc:437, 508-522): the matched posting's
@@ -4480,15 +4462,18 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `format 1.00 AAA`, with `Assets:Y 0.004 AAA`, it accepts
       `0.004 AAA {$1}` against `-0.004 AAA {$1}`, which is rejected here
       (fail-closed);
-    - Phase 4, which gives every posting that must balance with a
-      fixated lot price and no cost a cost while two or more entries
-      remain after Phase 3 (xact.cc:475-518), is not modelled, so such
-      a matched posting has no cost here and derives none for the
-      postings generated from it. Under `= /Assets:A/`, C++ accepts
-      `10 AAA {=$5}` against `$-50` with `Assets:X 0.5` and
-      `Assets:Y $-25`, which is rejected here (fail-closed), and rejects
-      it with `Assets:X 1` and `Assets:Y -10 AAA`, which is accepted
-      here (fail-open);
+    - Phase 4 gives every posting that must balance with a fixated lot
+      price and no cost a cost while the pool has no elided posting and
+      two or more entries remain after Phase 3 (xact.cc Phase 4,
+      `cost_from_lot_annotation`). A matched posting in that case has a
+      cost here too, from which the postings generated from it derive
+      theirs: under `= /Assets:A/`, C++ accepts `10 AAA {=$5}` against
+      `$-50` with `Assets:X 0.5` and `Assets:Y $-25`, and rejects it
+      with `Assets:Y $-20` or with `Assets:X 1` and `Assets:Y -10 AAA`,
+      as this does. The entries are counted only in an orientation in
+      which Phase 3 makes no conversion, since a conversion leaves one
+      entry, and a cost is counted under its commodity without the
+      annotation that C++ keys it by (fail either way);
     - Phase 6 rounds the per-unit cost of its annotation at the amount's
       precision, the cost commodity's display precision and six places
       more (pool.cc:460-468), where this keeps the exact quotient.
@@ -4497,11 +4482,13 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `Assets:Y $-3000000.00` is added, which is accepted here
       (fail-open), and accepts it with `Assets:Y $-2999999.97`, which is
       rejected here (fail-closed). The per-unit price of a `{{T}}` lot is
-      rounded in the same way (amount.cc:1909-1923) and enters a derived
-      cost unscaled, so the two differ by less than a unit in the sixth
-      place beyond the display precision that its commodity had when
-      the lot was read; this could fail either way, and no journal is
-      known on which it changes the verdict;
+      rounded in the same way (amount.cc:1909-1923) before C++ multiplies
+      it by the generated quantity, where `lotUnit` keeps it exact, so
+      the derived costs differ by the rounding times that quantity.
+      Under `= /Assets:A/` with `Assets:X 1` and `Assets:Y $-10`, C++
+      rejects `Assets:A 3 X {{$10}} @@ $10` against `Assets:B $-10` with
+      the remainder `$-0.000001`, where the derived cost here is `$10`;
+      this could fail either way;
     - the flag of `applyAutos` also covers an amount expression whose
       value is in the matched commodity, which C++ annotates only when
       that value carries the annotation (xact.cc:1546-1549). Under
@@ -4523,9 +4510,6 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `Assets:X  $-25 {$1}` and `Assets:Y  $-175` with the remainder
       `$25` and `$-25 {$1}`, and accepts them without the rule, while
       both are accepted here (fail-open);
-    - `PostSpec.lotTotal` stands in for the mark that C++ keeps on the
-      interned commodity, and its docstring gives a journal on which
-      this departs in each direction;
     - the display precision read here omits what the amounts of an
       automated transaction teach C++ (`zeroTestPrec`), and this can
       fail either way. Under `= /Food/` with `Assets:Savings $0.001`,
@@ -4553,33 +4537,51 @@ private def verifyExtended (st : St) (hline : Nat) (posts : List PostSpec)
     (batches : List (List (PostSpec × PostSpec × Bool)))
     (periodic : Bool) : Except String Unit :=
   let absQ := fun (q : ℚ) => if q < 0 then -q else q
+  -- the real pool meets the condition of Phase 4 (xact.cc Phase 4) when
+  -- Phase 3 makes no conversion: no elided posting, and two or more
+  -- nonzero entries, each posting under its cost's commodity if it has
+  -- a cost and else under its lot key (`lotKeyOf`)
+  let realPosts := posts.filter fun p => p.kind == .real || p.kind == .deferred
+  let entries := realPosts.foldl (init := ([] : List (LotKey × ℚ))) fun acc p =>
+    let e : Option (LotKey × ℚ) := match p.costVal, p.amount with
+      | some c, _ => some ((c.comm, none), c.q)
+      | none, some a => some (lotKeyOf p a, a.q)
+      | none, none => none
+    match e with
+    | some (k, q) =>
+        if acc.any (·.1 == k) then
+          acc.map fun (k', s) => (k', if k' == k then s + q else s)
+        else acc ++ [(k, q)]
+    | none => acc
+  let phase4Pool := realPosts.all (·.amount.isSome)
+    && (entries.filter (·.2 != 0)).length ≥ 2
   -- the weight of a generated posting `g` under the orientation `o`,
   -- `m` being the posting it was generated from and `d` the flag of
   -- `applyAutos`
   let weight := fun (o : PoolCandidate) (t : PostSpec × PostSpec × Bool) =>
     let (m, g, d) := t
     g.amount.map fun ga =>
-      -- the cost derived from the lot price `lu` per unit; for a lot
-      -- marked as a total, the price per unit of the amount as C++
-      -- holds it is `lu` times `scale`
-      let ofLot := fun (lu : Amount) (total : Bool) (scale : ℚ) =>
-        (lu.comm, if !total then lu.q * ga.q
-          else if ga.q < (0 : ℚ) then -(lu.q * scale) else lu.q * scale)
+      -- the cost derived from the lot price `lu` per reduced unit: the
+      -- price per unit times the generated quantity, a lot written as a
+      -- total included (`cost_from_lot_annotation`)
+      let ofLot := fun (lu : Amount) => (lu.comm, lu.q * ga.q)
       let derived : Option (String × ℚ) := do
         let ma ← m.amount
-        -- the matched posting has a cost: written, or computed by
-        -- Phase 3 in this orientation
+        -- the matched posting has a cost: written, computed by Phase 3
+        -- in this orientation, or given by Phase 4 to a fixated lot
         let converted := match o.exchange with
           | some ((kx, _), _) => lotKeyOf m ma == kx
           | none => false
-        guard (m.costVal.isSome || converted)
+        let fixed := o.exchange.isNone && phase4Pool && m.costVal.isNone
+          && m.fixated && m.lotUnit.isSome
+        guard (m.costVal.isSome || converted || fixed)
         match g.lotUnit with
-        | some lu => pure (ofLot lu g.lotTotal g.lotScale)
+        | some lu => pure (ofLot lu)
         | none =>
           guard (d && ma.comm != "")
           match m.lotUnit, m.costVal, o.exchange with
           | some lu, _, _ =>
-              pure (ofLot lu m.lotTotal (if periodic then m.lotScale else 1))
+              pure (ofLot lu)
           | none, some cv, _ =>
               guard (!periodic)
               pure (cv.comm, absQ (cv.q / ma.q) * ga.q)
@@ -4833,7 +4835,6 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           lotUnit := p.lotUnit.map fun lu =>
             let c := canonAmt stv lu
             if scale == 0 then c else ⟨c.comm, c.q / scale⟩
-          lotScale := if scale == 0 then 1 else scale
           -- the lot price that C++ keeps in the annotation of the amount:
           -- reduced as C++ parses it, and for `{{T}}` divided by the
           -- quantity, a quotient without a commodity taking the amount's,
@@ -6125,8 +6126,7 @@ private def finalizeAuto (st : St) (rawPosts : List (Nat × String)) :
                          cost := ann.cost
                          costPrec := if ann.perUnit then ann.costDecs + r.decimals
                            else ann.costDecs
-                         lotUnit := if ownLot then ann.lot.map (·.1) else none
-                         lotTotal := ownLot && ann.lotLit.any (·.2) } :: posts
+                         lotUnit := if ownLot then ann.lot.map (·.1) else none } :: posts
       let st := recordValueExprComms st lotComms
       let st := recordFixatedLotComms st fixComms
       pure { st with
