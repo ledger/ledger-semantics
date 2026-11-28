@@ -344,10 +344,11 @@ implicit.
 In the compositional model, arithmetic is exact, with quantities
 kept as rational numbers and rounding performed only at display,
 after all composition, so that approximation is applied once and
-never compounded. In the executable layer, display rounding and the
-rounded test for a zero remainder follow C++ at an exact decimal
-tie, through the binary expansion of `stream_out_mpq`
-(`src/amount.cc:208-245`) rather than by a decimal rule. The order
+never compounded. In the executable layer, display rounds an exact
+decimal tie half away from zero, and the test for a zero remainder
+counts a remainder within half a unit of the display precision as
+zero, an exact half included, as C++ does (`format_mpq_exact` and
+`amount_t::is_zero` in `src/amount.cc`). The order
 of accounts within a transaction carries no meaning in the model,
 and net balances are functions of the journal's denotation. Two
 journals with the same denotation therefore have the same net

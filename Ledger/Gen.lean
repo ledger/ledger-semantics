@@ -62,9 +62,9 @@ journals reach the driver's suppression of a total that is exactly
 zero, through the reversal accounts, and never its suppression of a
 nonzero total that shows as zero (`balancesOf` and `displayRow` in
 Driver). A value that fell exactly halfway between two displayable
-cents would be decided by the binary approximation through which C++
-prints an amount (`stream_out_mpq`, src/amount.cc:208-245), which the
-oracle reproduces in `Parse.cppRoundAt`; the generator still does not
+cents prints rounded half away from zero in C++ and here
+(`Parse.roundAt`), and a total of exactly half a unit leaves no row
+(`Parse.withinHalfUnit`); the generator still does not
 manufacture such ties, because a sweep corpus is meant to grow
 *construct* coverage, and a tie exercises the rounding of the display
 rather than any construct of the journal.

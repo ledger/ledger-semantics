@@ -40,8 +40,9 @@ outputs (the `SemanticBisimulation` ctest is the standing check):
     xact.cc:422-423), and when the two orders lead to different
     verdicts, the order-dependent rule passes a real residual in
     exactly two commodities.
-  - *Zero test and allowance*: the zero test rounds at display
-    precision as C++ prints an amount (`Parse.cppRoundAt`), widened in
+  - *Zero test and allowance*: the zero test asks whether the residual
+    lies within half a unit at display precision, an exact half
+    included (`Parse.withinHalfUnit`), widened in
     the real pool for a cost commodity shown without decimals
     (regress/1114), and asks for exact zero in the null commodity. A
     residual left to these tests passes when its part in each
@@ -176,42 +177,15 @@ structure PostSpec where
       divides the per-unit price out of the total and interns the
       annotated commodity (amount.cc:1908-1925); on an amount without a
       commodity it keeps no annotation (amount.cc:1908), and so, unlike
-      `lotUnit`, this is not set there. When the matched posting has a
-      cost and the template posting none, an automated posting whose
-      amount copies an annotation that bears the mark takes its
-      per-unit price, unscaled by its quantity and negated for a
-      negative amount, as its whole cost (xact.cc:1611-1621).
-
-      This field records what the posting writes, while C++ keeps the
-      mark on the interned commodity. The mark is not a semantic flag
-      (annotate.h:95), so annotations that differ only in it are equal
-      and ordered alike (annotate.h:120-125, annotate.cc:122-128), and
-      the pool returns the annotated commodity already interned for the
-      same base, per-unit price, date, tag, value expression and fixated
-      flag (pool.cc:200, 212-243). The lot of a key interned first in parse order, in the
-      same transaction or an earlier one, therefore decides the mark for
-      every later lot of that key, and a rule that takes this field for
-      the mark departs from C++ in each direction. Under `= /Assets:A/`
-      with `Assets:X 1` and `Assets:Y $-50`, C++ rejects
-      `10 AAA {{$50}} @ $5` against `$-50` with the remainder `$-45`,
-      but accepts it after an earlier transaction of
-      `10 AAA {$5} @ $5`, and accepts `10 AAA {{$50}}` written after
-      `10 AAA {$5}` in one transaction against `$-100`, where this field
-      is set (fail-closed). It accepts `10 AAA {$5} @ $5` against `$-50`
-      alone, but rejects it with the remainder `$-45` after an earlier
-      transaction of `10 AAA {{$50}} @ $5`, where this field is not set
-      (fail-open). -/
+      `lotUnit`, this is not set there. `lotPrice` reads it for the
+      rounding of that quotient. The mark itself only steers printing:
+      the cost that an automated posting derives from a lot price is the
+      price per unit times the generated quantity for `{{T}}` as for
+      `{P}` (`cost_from_lot_annotation` in xact.cc, `verifyExtended`),
+      so the mark that C++ keeps on the interned commodity, which the
+      lot of a key interned first decides (pool.cc:200, 212-243), reaches
+      no verdict here. -/
   lotTotal : Bool := false
-  /-- the factor by which a commodity equivalence reduced the amount,
-      and by which `lotUnit` was divided, or 1 when none applies. C++
-      parses the amount unreduced (textual_xacts.cc:583) and reduces it
-      at the end of `finalize` for a transaction, but not for a
-      periodic template (xact.cc:987-996), nor for a posting that an
-      automated transaction generates afterwards. Where the amount stays
-      unreduced, its price per unit, which C++ takes as the whole cost
-      derived from a lot marked as a total (xact.cc:1617-1621), is
-      `lotUnit` times this factor. -/
-  lotScale : ℚ := 1
   /-- the lot price per unit that C++ keeps in the annotation of the
       amount as written, for an amount with a commodity whose own lot
       price `lotUnit` records. A `{P}` is reduced through the commodity
@@ -223,10 +197,11 @@ structure PostSpec where
       commodity C++ rounds it half away from zero at the precision of
       the amount plus the display precision of that commodity plus six
       (amount.cc:1908-1923), while `lotUnit` keeps it exact and divides
-      it by `lotScale`. C++ reads that display precision after the
-      amount's literal has taught its precision to the commodity of the
-      amount as written (amount.cc:1836-1849), and this field reads it
-      as it stood before the posting (`finalizeXact`), which can differ
+      it by the factor of a commodity equivalence. C++ reads that
+      display precision after the amount's literal has taught its
+      precision to the commodity of the amount as written
+      (amount.cc:1836-1849), and this field reads it as it stood before
+      the posting (`finalizeXact`), which can differ
       only for a quotient in that commodity, a lot price that is never
       recorded (`exchangePoints`). After `1.00 EUR`
       has taught `EUR` two places, `3 XYZ {{10 EUR}}` keeps
@@ -487,6 +462,13 @@ structure PostSpec where
       lines that gives one (`noteDateOf`): `some (some d)` for the day
       `d`, and `some none` for a date that this reader does not read -/
   noteDate : Option (Option Int) := none
+  /-- the date that the note on the posting's own line gives it
+      (`noteDateOf`), encoded as `noteDate` is: the only note that C++
+      has read when it computes the balance assignment of that line
+      (`instance_t::parse_post`, src/textual_xacts.cc, the pre-parse
+      before `compute_balance_diff`;
+      test/regress/balance-assert-posting-date.test) -/
+  lineDate : Option (Option Int) := none
   deriving Repr
 
 instance : Inhabited PostSpec :=
@@ -512,9 +494,6 @@ structure AutoPost where
       derives that posting's cost from it when the matched posting has
       a cost and the template posting none (xact.cc:1613-1627) -/
   lotUnit : Option Amount := none
-  /-- the lot price of `lotUnit` is written as a total, `{{T}}` or
-      `{{=T}}`, as `PostSpec.lotTotal` records it -/
-  lotTotal : Bool := false
   deriving Repr
 
 inductive DateCmp where
@@ -593,7 +572,11 @@ private inductive Pending where
     here (wrong rows); with `Assets:A  $10` before, `<Assets:A>  5 EUR`
     followed by `Assets:A  = 0` in one transaction is rejected by C++
     and accepted here (fail-open), and `<Assets:A>  $3` followed by
-    `Assets:A  = 0` posts `$-13` in C++ and `$-10` here (wrong rows). -/
+    `Assets:A  = 0` posts `$-13` in C++ and `$-10` here (wrong rows).
+    The date of an event is that of its posting, the date that a note
+    gives the posting (`PostSpec.noteDate`) or else its transaction's,
+    and `none` where the note gives a date that this reader does not
+    read (`noteDateOf`). -/
 private inductive EvKind where
   | real | virt | timelog
   deriving DecidableEq
@@ -695,7 +678,7 @@ structure St where
   defaultYear : Option Int := none
   uuids : List String := []
   balances : List ((String × String) × ℚ) := []
-  datedEvents : List ((String × String) × Int × ℚ × EvKind) := []
+  datedEvents : List ((String × String) × Option Int × ℚ × EvKind) := []
   gens : List (List (Account × ℚ)) := []   -- reversed
   pending : Pending := .none
   /-- open timelog check-ins: the time, the account named under the
@@ -908,15 +891,15 @@ private def bumpPrecision (st : St) (comm : String) (d : Nat) : St :=
       | none => { st with precisions := (comm, d) :: st.precisions }
     { st' with amt := { st'.amt with precs := st'.precisions } }
 
-/-- Does `q` round to zero at `p` decimals? C++ `amount_t::is_zero`
-    prints the quantity at the precision in question through
-    `stream_out_mpq` and finds no nonzero digit (src/amount.cc:1417-1425
-    at 76b9dc2b2), so the test rounds as a printed amount does
-    (`cppRoundAt`): at precision 6 a residual of half a unit,
-    `0.0000005`, is zero, and at precision 7 the residual `0.00000005`
-    is not. -/
+/-- Is `q` zero at `p` decimals, as C++ `amount_t::is_zero` reads it?
+    C++ decides in exact arithmetic (`within_half_unit`,
+    src/amount.cc): `q` is zero when it lies within half a unit of
+    zero, an exact half included, so the residuals `0.0000005` at
+    precision 6 and `0.00000005` at precision 7 are both zero
+    (regress/balance-half-unit-residual), and `0.00000006` at
+    precision 7 is not (regress/balance-over-half-unit-residual). -/
 private def roundsToZeroAt (p : Nat) (q : ℚ) : Bool :=
-  cppRoundAt p q == 0
+  withinHalfUnit p q
 
 /-- Display-precision-tolerant zero test: does the residual round to
     zero at the commodity's learned precision? (Cost amounts never
@@ -2049,9 +2032,10 @@ private def parsePosting (st : St) (line : Nat) (raw : String)
   if content.isEmpty then
     pure (none, none, none, 0, false, [])
   else if !periodic && (content.startsWith "assert "
-      || content.startsWith "check " || content.startsWith "expr ") then
-    -- an inline `assert`, `check` or `expr` line: C++ verifies the first
-    -- two and evaluates the third, for which `finalizeXact` sets
+      || content.startsWith "check " || content.startsWith "expr "
+      || content.startsWith "eval ") then
+    -- an inline `assert`, `check`, `expr` or `eval` line: C++ verifies the
+    -- first two and evaluates the last two, for which `finalizeXact` sets
     -- `St.valueExprAll`. An assignment inside a check, or inside an
     -- assertion that holds, is a limit that `Result.valueExprAll` states;
     -- an assertion that fails makes C++ reject the journal
@@ -2580,6 +2564,22 @@ private structure ZeroCompletion where
       otherwise with at most one posting, of zero -/
   split : Bool
 
+/-- `$name` in an automated posting's account (ledger xact.cc
+`expand_account_variables`): `$account` and `$account_base` become the
+matched posting's account and its last component; any other name, and
+a `$` not followed by a letter or `_`, stays as written.  Substituted
+text is not rescanned. -/
+private partial def expandAccountVars (matched : String) : List Char → String
+  | [] => ""
+  | '$' :: rest =>
+    let name := rest.takeWhile fun c => c.isAlpha || c == '_'
+    let tail := expandAccountVars matched (rest.drop name.length)
+    match String.ofList name with
+    | "account" => matched ++ tail
+    | "account_base" => ((matched.splitOn ":").getLast?.getD matched) ++ tail
+    | n => "$" ++ n ++ tail
+  | c :: rest => c.toString ++ expandAccountVars matched rest
+
 /-- Extend a balanced transaction by its automated transactions, one
     rule at a time, as C++ runs `extend_xact` for each rule
     (journal.cc:659-661, xact.cc:1426-1691). Besides the extended
@@ -3015,7 +3015,18 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
                 (init := src) fun acc (k, v) =>
               String.intercalate v
                 (acc.splitOn ("tag(\"" ++ k ++ "\")"))
-            let bAmt := p.costVal.getD a
+            -- `b` and `cost` are get_cost (post.cc:404-421): the cost,
+            -- else, for an amount with a lot price, that price per unit
+            -- times the amount (amount_t::price), which is also the cost
+            -- that Phase 4 gives a fixated lot (`cost_from_lot_annotation`
+            -- in xact.cc), else the amount. A cost that Phase 3 computes
+            -- is not read here, a departure (wrong rows): under
+            -- `= /Food/` with `(Budget)  (-b)`, C++ books `$-11` for
+            -- `Expenses:Food 10 EUR` against `Assets:Cash $-11`, and
+            -- this books `-10 EUR`
+            let lotValue : Option Amount := p.lotUnit.bind fun lu =>
+              if a.comm == "" then none else some ⟨lu.comm, lu.q * a.q⟩
+            let bAmt := (p.costVal <|> lotValue).getD a
             let gAmt := p.gainVal.getD ⟨(p.costVal.getD a).comm, 0⟩
             let ctx := { st.amt with
               precs := st.precisions
@@ -3038,9 +3049,9 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
             String.intercalate rep (acc.splitOn pat)
           else acc
         let acct := ap.account
-        let acct := sub "$account" p.account acct
         let acct := sub "%(account)" p.account acct
         let acct := sub "%(payee)" payee acct
+        let acct := if ap.account.contains '$' then expandAccountVars p.account acct.toList else acct
         -- the factor of a commodity equivalence, by which `canonAmt`
         -- reduces the generated amount and by which the template's lot
         -- price per unit is divided, as `finalizeXact` divides that of a
@@ -3054,7 +3065,13 @@ private def applyAutos (st : St) (hline : Nat) (xdate : Option Int)
           lotUnit := ap.lotUnit.map fun lu =>
             let c := canonAmt st lu
             ⟨c.comm, c.q / scale⟩
-          lotTotal := ap.lotTotal, lotScale := scale
+          -- a generated posting takes the date of the posting that it was
+          -- generated from where its template posting has none
+          -- (xact.cc:1726-1727;
+          -- test/regress/balance-assert-posting-date-generated.test); a
+          -- date that a note of the template posting gives is not read
+          -- here, a departure
+          noteDate := p.noteDate
           : PostSpec }
   -- the refusals of completions that C++ splits or posts at zero (the
   -- docstring gives the rule and its witnesses): `loose` drops a
@@ -4360,28 +4377,29 @@ private def exchangePoints (st : St) (xact : List PostSpec)
     Otherwise, when the matched posting has a cost, written or computed
     by Phase 3 in the orientation taken, and the generated amount
     carries a lot price, it weighs the cost that C++ derives from that
-    price (xact.cc:1613-1627): the price per unit times the generated
-    quantity, or, for a lot written `{{T}}`, the price per unit
-    unscaled and negated for a negative quantity, since the annotation
-    keeps ANNOTATION_PRICE_NOT_PER_UNIT after amount parsing divides
-    the total by the quantity (amount.cc:1909-1923, `PostSpec.lotTotal`).
+    price (`cost_from_lot_annotation` in xact.cc): the price per unit
+    times the generated quantity, for a lot written `{{T}}` as for one
+    written `{P}`, since amount parsing stores the total divided by the
+    quantity (amount.cc:1909-1923) and ANNOTATION_PRICE_NOT_PER_UNIT
+    only steers printing. `lotUnit` is the price per reduced unit and
+    the generated amount is reduced here (`canonAmt`), so the product is
+    the one C++ forms from the amount as it holds it, reduced or not.
     The lot price is:
-    - the template amount's own (`AutoPost.lotUnit`). C++ never reduces
-      that amount, so the price per unit of a `{{T}}` lot is `lotUnit`
-      times `lotScale`. Under `= /Food/` with `Assets:X 1 AAA {$5}` and
+    - the template amount's own (`AutoPost.lotUnit`), which C++ never
+      reduces. Under `= /Food/` with `Assets:X 1 AAA {$5}` and
       `Assets:Y $-5`, C++ accepts `Expenses:Food 10 EUR @ $1.10` against
-      an elided posting, deriving `$5` for `Assets:X`, and with
-      `Assets:Y -1 AAA` it rejects the transaction;
+      an elided posting, deriving `$5` for `Assets:X`, as it does with
+      `Assets:X 2 AAA {{$5}}`, and with `Assets:Y -1 AAA` it rejects the
+      transaction;
     - else, when the generated amount copies the matched posting's
       annotation (the flag of `applyAutos`), the lot price that the
       matched posting writes. `finalize` reduces the matched amount at
-      its end (xact.cc:987-996), so the price per unit of a `{{T}}` lot
-      is `lotUnit` itself; a periodic template is not reduced, and
-      there it is `lotUnit` times `lotScale`. Beside `C 1 Kb = 1024 b`,
-      under `= /Food/` with `Assets:X 1` and `Assets:Y $-5`, C++ rejects
-      `Expenses:Food 2 Kb {{$10}} @ $5` against an elided posting,
-      deriving `$0.0048828125` for `Assets:X`, and accepts the same
-      postings in a periodic template, deriving `$5`;
+      its end (xact.cc:987-996), and a periodic template is not reduced;
+      the derived cost is the same either way. Beside `C 1 Kb = 1024 b`,
+      under `= /Food/` with `Assets:X 1` and `Assets:Y $-10`, C++
+      accepts `Expenses:Food 2 Kb {{$10}} @ $5` against an elided
+      posting, deriving `$10` for `Assets:X`, in a transaction and in a
+      periodic template alike, and with `Assets:Y $-5` it rejects both;
     - else, under the same flag in a transaction with a date, the
       per-unit cost with which Phase 6 annotates the matched amount
       (xact.cc:802-811, pool.cc:437, 508-522): the matched posting's
@@ -4444,15 +4462,18 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `format 1.00 AAA`, with `Assets:Y 0.004 AAA`, it accepts
       `0.004 AAA {$1}` against `-0.004 AAA {$1}`, which is rejected here
       (fail-closed);
-    - Phase 4, which gives every posting that must balance with a
-      fixated lot price and no cost a cost while two or more entries
-      remain after Phase 3 (xact.cc:475-518), is not modelled, so such
-      a matched posting has no cost here and derives none for the
-      postings generated from it. Under `= /Assets:A/`, C++ accepts
-      `10 AAA {=$5}` against `$-50` with `Assets:X 0.5` and
-      `Assets:Y $-25`, which is rejected here (fail-closed), and rejects
-      it with `Assets:X 1` and `Assets:Y -10 AAA`, which is accepted
-      here (fail-open);
+    - Phase 4 gives every posting that must balance with a fixated lot
+      price and no cost a cost while the pool has no elided posting and
+      two or more entries remain after Phase 3 (xact.cc Phase 4,
+      `cost_from_lot_annotation`). A matched posting in that case has a
+      cost here too, from which the postings generated from it derive
+      theirs: under `= /Assets:A/`, C++ accepts `10 AAA {=$5}` against
+      `$-50` with `Assets:X 0.5` and `Assets:Y $-25`, and rejects it
+      with `Assets:Y $-20` or with `Assets:X 1` and `Assets:Y -10 AAA`,
+      as this does. The entries are counted only in an orientation in
+      which Phase 3 makes no conversion, since a conversion leaves one
+      entry, and a cost is counted under its commodity without the
+      annotation that C++ keys it by (fail either way);
     - Phase 6 rounds the per-unit cost of its annotation at the amount's
       precision, the cost commodity's display precision and six places
       more (pool.cc:460-468), where this keeps the exact quotient.
@@ -4461,11 +4482,13 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `Assets:Y $-3000000.00` is added, which is accepted here
       (fail-open), and accepts it with `Assets:Y $-2999999.97`, which is
       rejected here (fail-closed). The per-unit price of a `{{T}}` lot is
-      rounded in the same way (amount.cc:1909-1923) and enters a derived
-      cost unscaled, so the two differ by less than a unit in the sixth
-      place beyond the display precision that its commodity had when
-      the lot was read; this could fail either way, and no journal is
-      known on which it changes the verdict;
+      rounded in the same way (amount.cc:1909-1923) before C++ multiplies
+      it by the generated quantity, where `lotUnit` keeps it exact, so
+      the derived costs differ by the rounding times that quantity.
+      Under `= /Assets:A/` with `Assets:X 1` and `Assets:Y $-10`, C++
+      rejects `Assets:A 3 X {{$10}} @@ $10` against `Assets:B $-10` with
+      the remainder `$-0.000001`, where the derived cost here is `$10`;
+      this could fail either way;
     - the flag of `applyAutos` also covers an amount expression whose
       value is in the matched commodity, which C++ annotates only when
       that value carries the annotation (xact.cc:1546-1549). Under
@@ -4487,9 +4510,6 @@ private def exchangePoints (st : St) (xact : List PostSpec)
       `Assets:X  $-25 {$1}` and `Assets:Y  $-175` with the remainder
       `$25` and `$-25 {$1}`, and accepts them without the rule, while
       both are accepted here (fail-open);
-    - `PostSpec.lotTotal` stands in for the mark that C++ keeps on the
-      interned commodity, and its docstring gives a journal on which
-      this departs in each direction;
     - the display precision read here omits what the amounts of an
       automated transaction teach C++ (`zeroTestPrec`), and this can
       fail either way. Under `= /Food/` with `Assets:Savings $0.001`,
@@ -4517,33 +4537,51 @@ private def verifyExtended (st : St) (hline : Nat) (posts : List PostSpec)
     (batches : List (List (PostSpec × PostSpec × Bool)))
     (periodic : Bool) : Except String Unit :=
   let absQ := fun (q : ℚ) => if q < 0 then -q else q
+  -- the real pool meets the condition of Phase 4 (xact.cc Phase 4) when
+  -- Phase 3 makes no conversion: no elided posting, and two or more
+  -- nonzero entries, each posting under its cost's commodity if it has
+  -- a cost and else under its lot key (`lotKeyOf`)
+  let realPosts := posts.filter fun p => p.kind == .real || p.kind == .deferred
+  let entries := realPosts.foldl (init := ([] : List (LotKey × ℚ))) fun acc p =>
+    let e : Option (LotKey × ℚ) := match p.costVal, p.amount with
+      | some c, _ => some ((c.comm, none), c.q)
+      | none, some a => some (lotKeyOf p a, a.q)
+      | none, none => none
+    match e with
+    | some (k, q) =>
+        if acc.any (·.1 == k) then
+          acc.map fun (k', s) => (k', if k' == k then s + q else s)
+        else acc ++ [(k, q)]
+    | none => acc
+  let phase4Pool := realPosts.all (·.amount.isSome)
+    && (entries.filter (·.2 != 0)).length ≥ 2
   -- the weight of a generated posting `g` under the orientation `o`,
   -- `m` being the posting it was generated from and `d` the flag of
   -- `applyAutos`
   let weight := fun (o : PoolCandidate) (t : PostSpec × PostSpec × Bool) =>
     let (m, g, d) := t
     g.amount.map fun ga =>
-      -- the cost derived from the lot price `lu` per unit; for a lot
-      -- marked as a total, the price per unit of the amount as C++
-      -- holds it is `lu` times `scale`
-      let ofLot := fun (lu : Amount) (total : Bool) (scale : ℚ) =>
-        (lu.comm, if !total then lu.q * ga.q
-          else if ga.q < (0 : ℚ) then -(lu.q * scale) else lu.q * scale)
+      -- the cost derived from the lot price `lu` per reduced unit: the
+      -- price per unit times the generated quantity, a lot written as a
+      -- total included (`cost_from_lot_annotation`)
+      let ofLot := fun (lu : Amount) => (lu.comm, lu.q * ga.q)
       let derived : Option (String × ℚ) := do
         let ma ← m.amount
-        -- the matched posting has a cost: written, or computed by
-        -- Phase 3 in this orientation
+        -- the matched posting has a cost: written, computed by Phase 3
+        -- in this orientation, or given by Phase 4 to a fixated lot
         let converted := match o.exchange with
           | some ((kx, _), _) => lotKeyOf m ma == kx
           | none => false
-        guard (m.costVal.isSome || converted)
+        let fixed := o.exchange.isNone && phase4Pool && m.costVal.isNone
+          && m.fixated && m.lotUnit.isSome
+        guard (m.costVal.isSome || converted || fixed)
         match g.lotUnit with
-        | some lu => pure (ofLot lu g.lotTotal g.lotScale)
+        | some lu => pure (ofLot lu)
         | none =>
           guard (d && ma.comm != "")
           match m.lotUnit, m.costVal, o.exchange with
           | some lu, _, _ =>
-              pure (ofLot lu m.lotTotal (if periodic then m.lotScale else 1))
+              pure (ofLot lu)
           | none, some cv, _ =>
               guard (!periodic)
               pure (cv.comm, absQ (cv.q / ma.q) * ga.q)
@@ -4658,15 +4696,16 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   let valueTagged := namesValueTag (noteText _header)
     || rawPosts.any (fun (_, r) => namesValueTag (noteText r))
     || st.applyTags.any (·.any namesValueTag)
-  -- an `expr` line of a dated transaction (`parsePosting`), which C++
-  -- evaluates as it reads the transaction, before any look-up of its UUID
-  -- (textual_xacts.cc:1107-1118), in a scope where an assignment defines a
-  -- name that a valuation can call, sets `St.valueExprAll`
+  -- an `expr` or `eval` line of a dated transaction (`parsePosting`),
+  -- which C++ evaluates as it reads the transaction, before any look-up of
+  -- its UUID (textual_xacts.cc:1107-1118), in a scope where an assignment
+  -- defines a name that a valuation can call, sets `St.valueExprAll`
   -- (`Result.valueExprAll`): after `expr market(a, d, t) = 7` as a line of
   -- a transaction, or of a duplicate of a UUID, `bal -X $` shows 7 for
   -- every account on both C++ binaries
   let st := if !periodic && rawPosts.any (fun (_, r) =>
-      (stripStatus (trimS (splitNote r).1)).startsWith "expr ") then
+      let c := stripStatus (trimS (splitNote r).1)
+      c.startsWith "expr " || c.startsWith "eval ") then
     { st with valueExprAll := true }
   else st
   -- parse postings, learning styles as we go; standalone comments
@@ -4724,22 +4763,21 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
       stv := bumpPrecision stv c d
     -- a style learned from a posting amount reaches its commodity, as
     -- C++ migrates it to a commodity that is not locked
-    -- (amount.cc:1836-1837). Three departures are known. First, C++
+    -- (amount.cc:1836-1837). C++ migrates no style to a commodity that a
+    -- `D` directive or a `format` subdirective has locked
+    -- (COMMODITY_STYLE_NO_MIGRATE; textual_directives.cc, the
+    -- `default_commodity_directive` and `commodity_format_directive`),
+    -- which `lockPrecision` records in `St.lockedPrec`, so a locked
+    -- commodity learns no style here either: after
+    -- `commodity NOK` with `format 1,000.00 NOK`, `X 0,07 NOK` reads
+    -- 0.07 locally and a later `1,500 NOK` is 1500 (regress
+    -- decimal-comma-order). Two departures are known. First, C++
     -- reads a bare amount with the style of the null commodity
     -- (amount.cc:1714-1715), which only the amount of a `D` directive
     -- changes (amount.cc:1850, textual_directives.cc:157), while a bare
     -- posting amount teaches it here: after `X 10,50` against an elided
     -- `Y`, C++ accepts a later bare `5.25`, which is rejected here as
-    -- ambiguous (fail-closed). Second, C++ migrates no style to a
-    -- commodity that a `D` directive or a `format` subdirective has
-    -- locked (amount.cc:1836; textual_directives.cc:165, 875), while
-    -- `lockPrecision` locks the precision alone and the style is
-    -- learned here: after `D 1,000.00 EUR` and `X 10,50 EUR`, C++
-    -- accepts a later `5.25 EUR`, which is rejected here as ambiguous
-    -- (fail-closed), and after `D $1,000.00` and `X $1,5`, or after
-    -- `commodity EUR` with `format 1,000.00 EUR` and `X 10,5 EUR`, C++
-    -- reads a later `$1,500` or `1,500 EUR` as 1500, where it is read
-    -- as 1.5 here (wrong rows). Third, an amount expression teaches no
+    -- ambiguous (fail-closed). Second, an amount expression teaches no
     -- style here, since `parseAmount` reports none for it, while C++
     -- parses each literal of a posting expression with migration
     -- (textual_xacts.cc:585-587, token.cc:548-555), so that the
@@ -4749,7 +4787,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
     -- where it is read as 1500 here (wrong rows)
     match learned with
     | some (c, b) =>
-        stv := { stv with amt := { stv.amt with styles := (c, b) :: stv.amt.styles } }
+        if !stv.lockedPrec.contains c then
+          stv := { stv with amt := { stv.amt with styles := (c, b) :: stv.amt.styles } }
     | none => pure ()
     -- the decimals of a posting amount reach its commodity, as C++
     -- migrates them (amount.cc:1836-1849). For an amount expression
@@ -4796,12 +4835,11 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           lotUnit := p.lotUnit.map fun lu =>
             let c := canonAmt stv lu
             if scale == 0 then c else ⟨c.comm, c.q / scale⟩
-          lotScale := if scale == 0 then 1 else scale
           -- the lot price that C++ keeps in the annotation of the amount:
           -- reduced as C++ parses it, and for `{{T}}` divided by the
-          -- quantity, a quotient without a commodity taking the amount's
-          -- but where the amount is in `%` (amount.cc:799-808, 814-815),
-          -- and rounded at the amount's precision plus the display
+          -- quantity, a quotient without a commodity taking the amount's,
+          -- `%` included, since amount arithmetic gives `%` no meaning
+          -- of its own (amount_t::operator/=), and rounded at the amount's precision plus the display
           -- precision of the quotient's commodity plus six
           -- (amount.cc:1905-1923; test/regress/3232.test writes both
           -- forms), read as it stood before the posting, which can differ
@@ -4814,7 +4852,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
             else p.lotUnit.map fun lu =>
               let c := canonAmt stv lu
               let rc := (rawAmount.map (·.comm)).getD ""
-              let comm := if p.lotTotal && c.comm == "" && rc != "%" then rc else c.comm
+              let comm := if p.lotTotal && c.comm == "" then rc else c.comm
               if p.lotTotal && comm != "" then
                 ⟨comm, roundAt (p.amtPrec + (precsBefore.lookup comm).getD 0 + 6) c.q⟩
               else c
@@ -4824,7 +4862,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           costLotComm := p.costLotComm.map named
           rateFixed := rawAmount.any fun a => a.comm != "" && !p.annotated
             && stv.fixatedComms.contains (some a.comm)
-          noteDate := noteDateOf stv p.note }
+          noteDate := noteDateOf stv p.note
+          lineDate := noteDateOf stv p.note }
         posts := p :: posts
     | none => pure ()
   let ordered := posts.reverse
@@ -4924,18 +4963,23 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
     let l := upd l (k.1, k.2, false)
     if isReal then upd l (k.1, k.2, true) else l
   let xd := (headerDateF stv.dfmt stv.defaultYear _header).getD 0
-  -- the account's balance as of this transaction's date (#1092,
+  -- the account's balance as of the assignment's date (#1092,
   -- textual_xacts.cc:430-438). The real-only balance leaves out only
   -- the virtual postings, so a timelog posting stays in it
-  -- (textual_xacts.cc:435, and account.cc:868 in file order). C++
-  -- compares the date of each earlier posting itself (`post_t::date`,
-  -- post.cc:143-174), which a posting note `; [DATE]` sets, while every
-  -- event here carries the date of its transaction, a known departure:
-  -- with `20 EUR` and `$10  ; [2024/12/01]` posted to `Assets:A` on
-  -- 2024/01/01, C++ reads only the euros for `Assets:A  = 0` on
-  -- 2024/06/01 and posts `-20 EUR`, which is rejected here
-  -- (fail-closed), and for `Assets:A  = $0` it posts a zero, where the
-  -- dollars are moved out here (wrong rows). An assignment also reads
+  -- (textual_xacts.cc:435, and account.cc:868 in file order). The
+  -- balance is read as of the date of the assigning posting, which C++
+  -- takes from `post_t::date` (post.cc:143-174) once it has read the
+  -- note on the posting's own line and no later one (`PostSpec.lineDate`),
+  -- and each earlier posting counts by its own date (`PostSpec.noteDate`,
+  -- recorded in `St.datedEvents`), both witnessed by
+  -- test/regress/balance-assert-posting-date.test and
+  -- balance-assert-posting-date-generated.test. Two departures remain: a
+  -- date that a note of the transaction or an `apply tag` gives the
+  -- transaction (`xactNoteDate`), which C++ follows through
+  -- `xact_t::date` for the cutoff and for the earlier postings, is
+  -- followed for neither, both reading `xd`; and under `--effective` C++
+  -- orders by effective dates, which this reader never reads. An
+  -- assignment also reads
   -- its account as written, while C++ reads it after a payee rule has
   -- mapped an `Unknown` account (journal_t::register_account,
   -- journal.cc:179-188), and the balances here are kept under the mapped
@@ -4944,9 +4988,9 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   -- posted to `Expenses:Unknown` by the payee `Grocer`, C++ rejects
   -- `Expenses:Unknown  = 0` in a later transaction of that payee, which
   -- is accepted here (fail-open)
-  let balAsOf := fun (acct comm : String) (realOnly : Bool) =>
+  let balAsOf := fun (acct comm : String) (realOnly : Bool) (cutoff : Int) =>
     stv.datedEvents.foldl (init := (0 : ℚ)) fun acc ((a, c), d, q, k) =>
-      if a == acct && c == comm && d <= xd && (!realOnly || k != .virt)
+      if a == acct && c == comm && d.any (· <= cutoff) && (!realOnly || k != .virt)
       then acc + q else acc
   for p in ordered do
     match p.assignTarget with
@@ -4965,7 +5009,17 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         -- a departure recorded at `EvKind`
         let realOnly := p.kind == .real && stv.datedEvents.any
           fun ((a, _), _, _, k) => a == p.account && k == .real
-        let curOf := fun (c : String) => balAsOf p.account c realOnly
+        -- a note date that `priceDay` does not read (`some none`, as
+        -- under `--input-date-format` or a two-digit year) is refused at
+        -- the assignment that would read it (fail-closed), rather than
+        -- guessed
+        if stv.datedEvents.any (fun ((a, _), d, _, _) => a == p.account && d.isNone) then
+          err p.line "balance assignment reads a posting whose note date is not read"
+        let cutoff ← match p.lineDate with
+          | some (some d) => pure d
+          | some none => err p.line "balance assignment dated by a note whose date is not read"
+          | none => pure xd
+        let curOf := fun (c : String) => balAsOf p.account c realOnly cutoff
           + ((intra.lookup (p.account, c, realOnly)).getD 0)
         if target.comm == "" then
           -- a target without a commodity (textual_xacts.cc:817-871). C++
@@ -5010,8 +5064,8 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
           -- `$0.0004` and so zeroes the account, and with
           -- `Assets:B  1 BAR @ 0.0004 EUR` beside the `FOO`, it is rejected
           -- by C++ and here. With `@ $0.005` in the cost shape, the
-          -- difference of exactly half a unit is zero, since its binary
-          -- expansion rounds down (`cppRoundAt`), so that `Assets:A  = 0`
+          -- difference of exactly half a unit is zero (`withinHalfUnit`),
+          -- so that `Assets:A  = 0`
           -- posts a zero and a later `Assets:A  $0.01` leaves the account
           -- at `$0.005`, which shows as zero in C++ and here. The commodities
           -- considered are those of the account's balance and of its
@@ -5433,9 +5487,12 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         -- `0 AAPL {$40}` leave its elided posting without an amount,
         -- which it rejects (xact.cc:1014-1015). This accepts the journal
         -- with no nonzero flow (fail-open).
+        -- the completion is the elided posting itself, which keeps the
+        -- date of its note (xact.cc:234-246;
+        -- test/regress/balance-assert-posting-date-generated.test)
         let comps := residualExact.map fun (c, s) =>
           { line := e.line, inferred := costTagged c s, note := e.note
-            account := e.account, kind := e.kind
+            account := e.account, kind := e.kind, noteDate := e.noteDate
             amount := some ⟨c, -s⟩, splitRisk := atRisk c : PostSpec }
         let kept := pool.filter fun p => !(p.amount.isNone && p.assignTarget.isNone)
         -- the completions follow the postings kept, while C++ fills the
@@ -5516,7 +5573,11 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   -- flows: own amounts of every posting
   let flows := finalPosts.filterMap fun p =>
     p.amount.map fun a => (Account.mk (acctFor p.account) a.comm, a.q)
-  -- running balances (dated, for date-ordered assignments — 1092)
+  -- running balances (dated, for date-ordered assignments — 1092), each
+  -- event dated by its posting's note, else by its transaction
+  let evDate := fun (p : PostSpec) => match p.noteDate with
+    | none => some xd
+    | some d => d
   for p in finalPosts do
     match p.amount with
     | some a =>
@@ -5524,7 +5585,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
         stv := bumpBal stv nm a.comm a.q
         stv := bumpStat stv nm a.comm p.inferred a.q
         stv := { stv with datedEvents :=
-          ((nm, a.comm), xd, a.q, if p.kind == .real then .real else .virt)
+          ((nm, a.comm), evDate p, a.q, if p.kind == .real then .real else .virt)
             :: stv.datedEvents }
     | none => pure ()
   -- C++ adds every posting that is not deferred to its account, with or
@@ -5544,7 +5605,7 @@ private def finalizeXact (st : St) (hline : Nat) (_header : String)
   for p in rposts do
     if p.kind == .real && p.amount.isNone then
       stv := { stv with datedEvents :=
-        ((acctFor p.account, ""), xd, 0, .real) :: stv.datedEvents }
+        ((acctFor p.account, ""), evDate p, 0, .real) :: stv.datedEvents }
   -- the points of `costPoints`, written now that the transaction is
   -- balanced, since Phase 6 follows the implicit exchange of Phase 3,
   -- and those of the costs that the implicit exchange computes where the
@@ -5606,6 +5667,37 @@ private def unslash (r : String) : String :=
   if r.length ≥ 2 && r.startsWith "/" && r.endsWith "/" then
     String.ofList ((r.drop 1).toString.toList.dropLast)
   else r
+
+/-- The text between a pattern's delimiters `d`, with its backslash
+    escapes applied as `scan_pattern_literal` (exprbase.h) applies them:
+    with `regex`, `\d` and `\\` stand for the character after the
+    backslash and every other `\X` is kept whole; without it, every
+    `\X` stands for `X`. -/
+private def patternEscapes (regex : Bool) (d : Char) : List Char → List Char
+  | '\\' :: c :: r =>
+      if regex && c != d && c != '\\' then '\\' :: c :: patternEscapes regex d r
+      else c :: patternEscapes regex d r
+  | c :: r => c :: patternEscapes regex d r
+  | [] => []
+
+/-- The name an automated-transaction line gives, as textual_xacts.cc
+    Phase 1 (`instance_t::automated_xact_directive`) reads it: inside
+    `'`, `"` or `/` delimiters the name loses them and has its escapes
+    applied.  A name being defined (`= NAME :: PRED`) drops every
+    backslash; the name given to `enable`, `disable` or `delete`
+    (`forCommand`) is a regex, and inside `/.../` keeps every `\X`
+    whole but `\/` and `\\`, as a query's `/regex/` does.  A bare name
+    is returned unchanged. -/
+private def autoXactName (forCommand : Bool) (tok : String) : String :=
+  let cs := tok.toList
+  match cs.head? with
+  | some d =>
+      if cs.length ≥ 2 && cs.getLast? == some d
+          && (d == '\'' || d == '"' || d == '/') then
+        String.ofList
+          (patternEscapes (forCommand && d == '/') d ((cs.drop 1).dropLast))
+      else tok
+  | none => tok
 
 private def escLit (r : String) : String :=
   String.join (r.toList.map fun ch =>
@@ -6034,8 +6126,7 @@ private def finalizeAuto (st : St) (rawPosts : List (Nat × String)) :
                          cost := ann.cost
                          costPrec := if ann.perUnit then ann.costDecs + r.decimals
                            else ann.costDecs
-                         lotUnit := if ownLot then ann.lot.map (·.1) else none
-                         lotTotal := ownLot && ann.lotLit.any (·.2) } :: posts
+                         lotUnit := if ownLot then ann.lot.map (·.1) else none } :: posts
       let st := recordValueExprComms st lotComms
       let st := recordFixatedLotComms st fixComms
       pure { st with
@@ -6805,8 +6896,7 @@ private def handleDirective (st : St) (n : Nat) (t : String) :
       -- `Assets:Cash  $1.2345` against an elided `Equity` and then
       -- `D $1.00`, `3 AAPL @@ $100` records $33.3333333333 in C++ and
       -- $33.33333333 here. C++ locks the style with the same flag, which
-      -- `lockPrecision` does not model; the style rule of `finalizeXact`
-      -- records that departure
+      -- the style rule of `finalizeXact` reads from `St.lockedPrec`
       match parseAmount st.amt n restS with
       | .ok r =>
           let st := lockPrecision st r.amount.comm r.decimals
@@ -8410,7 +8500,7 @@ def run (input0 : String) (dcDefault : Bool := false)
               -- balance, from which C++ leaves out only virtual postings
               -- (textual_xacts.cc:398-409, 435)
               st := { st with datedEvents :=
-                ((a.name, a.commodity), ((stop / 86400 : ℚ).floor : Int),
+                ((a.name, a.commodity), some ((stop / 86400 : ℚ).floor : Int),
                  dq, .timelog) :: st.datedEvents }
       else if t.startsWith "= " then
         -- auto-xact: compile predicate, collect template block;
@@ -8428,8 +8518,10 @@ def run (input0 : String) (dcDefault : Bool := false)
                 else if last == "delete" then some (nm, none)
                 else none
           | _ => none
+        -- textual_xacts.cc Phase 1 and 3: a command matches stored
+        -- names with the regex its name gives (`autoXactName true`)
         let nameMatches := fun (nm : String) (r : AutoRule) =>
-          let nm := unquoteAny nm
+          let nm := autoXactName true nm
           match r.name with
           | some n =>
               n == nm ||
@@ -8445,12 +8537,14 @@ def run (input0 : String) (dcDefault : Bool := false)
             st := { st with autos := st.autos.filter fun r =>
               !(nameMatches nm r) }
         | none =>
-        -- `= "name" :: PRED` names the rule
+        -- `= "name" :: PRED` names the rule; textual_xacts.cc Phase 1
+        -- stores the name with every backslash dropped
+        -- (`autoXactName false`), whatever its delimiters
         let (ruleName, predS) :=
           match predS.splitOn "::" with
           | [nm, rest] =>
               let nm := trimS nm
-              (some (unquoteAny nm), trimS rest)
+              (some (autoXactName false nm), trimS rest)
           | _ => (none, predS)
         -- test/regress/842.test: `tag("K") == "V"` is read within the
         -- bounds of `tagEqScan`, which approved this line
